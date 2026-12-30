@@ -1,0 +1,20 @@
+﻿{
+  "name": "KILCK Jobs",
+  "short_name": "KILCK",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0d10",
+  "theme_color": "#d5001c",
+  "icons": [
+    {
+      "src": "/static/icons/staticicons192x192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/static/icons/staticicons512x512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
