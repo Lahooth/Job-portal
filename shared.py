@@ -3,11 +3,20 @@ import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+try:
+    import psycopg2
+    import psycopg2.extras
+except ImportError:
+    psycopg2 = None
+
 SECRET_KEY = os.environ.get("FLASK_SECRET_KEY", "dev-only-change-me")
 HR_PASSCODE = os.environ.get("HR_PASSCODE", "hr123")
 ADMIN_PASSCODE = os.environ.get("ADMIN_PASSCODE", "admin123")
 DB_PATH = os.environ.get("PORTAL_DB_PATH", "portal.db")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 FINE_CAP_INR = int(os.environ.get("FINE_CAP_INR", "5000"))
+
+USE_POSTGRES = bool(DATABASE_URL)
 
 BASE_CSS = """<!doctype html>
 <html lang="en">
@@ -190,7 +199,35 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return 2 * r * math.asin(math.sqrt(a))
 
 
-def connect_db() -> sqlite3.Connection:
+class _PgConnectionWrapper:
+    """Thin wrapper so existing SQLite-style queries (?, execute, commit, close) work on Postgres."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql: str, params=None):
+        cur = self._conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        pg_sql = sql.replace("?", "%s")
+        cur.execute(pg_sql, params or ())
+        return cur
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+
+def connect_db():
+    if USE_POSTGRES:
+        if psycopg2 is None:
+            raise RuntimeError("psycopg2-binary is required when DATABASE_URL is set.")
+        db_url = DATABASE_URL
+        if db_url.startswith("postgres://"):
+            db_url = db_url.replace("postgres://", "postgresql://", 1)
+        raw_conn = psycopg2.connect(db_url)
+        return _PgConnectionWrapper(raw_conn)
+
     db_dir = os.path.dirname(os.path.abspath(DB_PATH))
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
@@ -204,74 +241,145 @@ def connect_db() -> sqlite3.Connection:
 def init_db() -> None:
     conn = connect_db()
     try:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS jobs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                company TEXT NOT NULL,
-                country TEXT NOT NULL,
-                state TEXT NOT NULL,
-                city TEXT NOT NULL,
-                area TEXT NOT NULL,
-                lat REAL,
-                lon REAL,
-                salary_currency TEXT NOT NULL,
-                salary_min INTEGER NOT NULL,
-                salary_max INTEGER NOT NULL,
-                salary_period TEXT NOT NULL,
-                skills TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
+        if USE_POSTGRES:
+            ddl_statements = [
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id SERIAL PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    company TEXT NOT NULL,
+                    country TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    city TEXT NOT NULL,
+                    area TEXT NOT NULL,
+                    lat DOUBLE PRECISION,
+                    lon DOUBLE PRECISION,
+                    salary_currency TEXT NOT NULL,
+                    salary_min INTEGER NOT NULL,
+                    salary_max INTEGER NOT NULL,
+                    salary_period TEXT NOT NULL,
+                    skills TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS applications (
+                    id SERIAL PRIMARY KEY,
+                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    candidate_name TEXT NOT NULL,
+                    candidate_email TEXT NOT NULL,
+                    candidate_skills TEXT NOT NULL,
+                    resume_note TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    rejection_reason TEXT,
+                    applied_at TEXT NOT NULL,
+                    response_due TEXT NOT NULL,
+                    responded_at TEXT
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS salary_reports (
+                    id SERIAL PRIMARY KEY,
+                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    candidate_email TEXT NOT NULL,
+                    jd_salary TEXT NOT NULL,
+                    offered_salary TEXT NOT NULL,
+                    details TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS company_strikes (
+                    company TEXT PRIMARY KEY,
+                    strikes INTEGER NOT NULL DEFAULT 0,
+                    unpaid_penalty_inr INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS penalty_payments (
+                    id SERIAL PRIMARY KEY,
+                    company TEXT NOT NULL,
+                    amount_inr INTEGER NOT NULL,
+                    payment_ref TEXT NOT NULL,
+                    cleared_by TEXT NOT NULL DEFAULT 'admin',
+                    paid_at TEXT NOT NULL
+                )
+                """,
+            ]
+            for stmt in ddl_statements:
+                conn.execute(stmt)
+            conn.commit()
+        else:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    company TEXT NOT NULL,
+                    country TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    city TEXT NOT NULL,
+                    area TEXT NOT NULL,
+                    lat REAL,
+                    lon REAL,
+                    salary_currency TEXT NOT NULL,
+                    salary_min INTEGER NOT NULL,
+                    salary_max INTEGER NOT NULL,
+                    salary_period TEXT NOT NULL,
+                    skills TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS applications (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-                candidate_name TEXT NOT NULL,
-                candidate_email TEXT NOT NULL,
-                candidate_skills TEXT NOT NULL,
-                resume_note TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                rejection_reason TEXT,
-                applied_at TEXT NOT NULL,
-                response_due TEXT NOT NULL,
-                responded_at TEXT
-            );
+                CREATE TABLE IF NOT EXISTS applications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    candidate_name TEXT NOT NULL,
+                    candidate_email TEXT NOT NULL,
+                    candidate_skills TEXT NOT NULL,
+                    resume_note TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    rejection_reason TEXT,
+                    applied_at TEXT NOT NULL,
+                    response_due TEXT NOT NULL,
+                    responded_at TEXT
+                );
 
-            CREATE TABLE IF NOT EXISTS salary_reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-                candidate_email TEXT NOT NULL,
-                jd_salary TEXT NOT NULL,
-                offered_salary TEXT NOT NULL,
-                details TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open',
-                created_at TEXT NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS salary_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    candidate_email TEXT NOT NULL,
+                    jd_salary TEXT NOT NULL,
+                    offered_salary TEXT NOT NULL,
+                    details TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS company_strikes (
-                company TEXT PRIMARY KEY,
-                strikes INTEGER NOT NULL DEFAULT 0,
-                unpaid_penalty_inr INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS company_strikes (
+                    company TEXT PRIMARY KEY,
+                    strikes INTEGER NOT NULL DEFAULT 0,
+                    unpaid_penalty_inr INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS penalty_payments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                company TEXT NOT NULL,
-                amount_inr INTEGER NOT NULL,
-                payment_ref TEXT NOT NULL,
-                cleared_by TEXT NOT NULL DEFAULT 'admin',
-                paid_at TEXT NOT NULL
-            );
-            """
-        )
-        conn.commit()
+                CREATE TABLE IF NOT EXISTS penalty_payments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    company TEXT NOT NULL,
+                    amount_inr INTEGER NOT NULL,
+                    payment_ref TEXT NOT NULL,
+                    cleared_by TEXT NOT NULL DEFAULT 'admin',
+                    paid_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.commit()
     finally:
         conn.close()
 
 
-def sync_overdue_strikes(conn: sqlite3.Connection) -> None:
+def sync_overdue_strikes(conn) -> None:
     today = utc_now().date().isoformat()
     overdue_rows = conn.execute(
         """
@@ -297,15 +405,28 @@ def sync_overdue_strikes(conn: sqlite3.Connection) -> None:
             """,
             (now_iso, row["id"]),
         )
-        conn.execute(
-            """
-            INSERT INTO company_strikes (company, strikes, unpaid_penalty_inr, updated_at)
-            VALUES (?, 1, 500, ?)
-            ON CONFLICT(company) DO UPDATE SET
-                strikes = strikes + 1,
-                unpaid_penalty_inr = MIN(unpaid_penalty_inr + 500, ?),
-                updated_at = excluded.updated_at
-            """,
-            (row["company"], now_iso, FINE_CAP_INR),
-        )
+        if USE_POSTGRES:
+            conn.execute(
+                """
+                INSERT INTO company_strikes (company, strikes, unpaid_penalty_inr, updated_at)
+                VALUES (?, 1, 500, ?)
+                ON CONFLICT (company) DO UPDATE SET
+                    strikes = company_strikes.strikes + 1,
+                    unpaid_penalty_inr = LEAST(company_strikes.unpaid_penalty_inr + 500, ?),
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (row["company"], now_iso, FINE_CAP_INR),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO company_strikes (company, strikes, unpaid_penalty_inr, updated_at)
+                VALUES (?, 1, 500, ?)
+                ON CONFLICT(company) DO UPDATE SET
+                    strikes = strikes + 1,
+                    unpaid_penalty_inr = MIN(unpaid_penalty_inr + 500, ?),
+                    updated_at = excluded.updated_at
+                """,
+                (row["company"], now_iso, FINE_CAP_INR),
+            )
     conn.commit()
