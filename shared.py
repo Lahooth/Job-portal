@@ -1,432 +1,250 @@
-import math
 import os
-import sqlite3
-from datetime import datetime, timedelta, timezone
 
-try:
-    import psycopg2
-    import psycopg2.extras
-except ImportError:
-    psycopg2 = None
+from flask import Flask, redirect, render_template_string, request, url_for
 
-SECRET_KEY = os.environ.get("FLASK_SECRET_KEY", "dev-only-change-me")
-HR_PASSCODE = os.environ.get("HR_PASSCODE", "hr123")
-ADMIN_PASSCODE = os.environ.get("ADMIN_PASSCODE", "admin123")
-DB_PATH = os.environ.get("PORTAL_DB_PATH", "portal.db")
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-FINE_CAP_INR = int(os.environ.get("FINE_CAP_INR", "5000"))
+from shared import (
+    BASE_CSS,
+    SLA_WORKING_DAYS,
+    add_working_days,
+    connect_db,
+    init_db,
+    sync_overdue_strikes,
+    utc_now,
+)
 
-USE_POSTGRES = bool(DATABASE_URL)
+app = Flask(__name__)
+init_db()
 
-BASE_CSS = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>KILCK</title>
-  <meta name="theme-color" content="#d5001c">
-  <link rel="manifest" href="/static/manifest.json">
-  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/staticicons192x192.png">
-  <link rel="apple-touch-icon" href="/static/icons/staticicons512x512.png">
-  <style>
-    :root {
-      --bg: #0b0d10;
-      --panel: #12161c;
-      --border: #262d38;
-      --text: #f3f4f6;
-      --muted: #9ca3af;
-      --accent: #d5001c;
-      --ok: #16a34a;
-      --warn: #d97706;
-      --err: #dc2626;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: Inter, system-ui, -apple-system, sans-serif;
-      padding: 24px;
-      max-width: 980px;
-      margin-inline: auto;
-    }
-    nav {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      padding: 14px 18px;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-top: 3px solid var(--accent);
-      border-radius: 10px;
-      margin-bottom: 24px;
-    }
-    .brand {
-      color: var(--text);
-      text-decoration: none;
-      font-weight: 800;
-      letter-spacing: 0.08em;
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .brand-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 999px;
-      background: var(--accent);
-      display: inline-block;
-    }
-    .brand-sub {
-      font-size: 11px;
-      color: var(--muted);
-      font-weight: 600;
-      letter-spacing: 0.12em;
-    }
-    .nav-links { display: flex; flex-wrap: wrap; gap: 14px; }
-    .nav-links a {
-      color: var(--text);
-      text-decoration: none;
-      font-size: 14px;
-      opacity: 0.9;
-    }
-    .nav-links a:hover { color: #ff4d64; }
-    h1, h2, h3 { margin-top: 0; }
-    .muted { color: var(--muted); }
-    .badge-flag {
-      display: inline-block;
-      margin-left: 8px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 700;
-      background: rgba(220, 38, 38, 0.18);
-      border: 1px solid var(--err);
-      color: #fca5a5;
-      vertical-align: middle;
-    }
-    .badge-verified {
-      display: inline-block;
-      margin-left: 8px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 700;
-      background: rgba(217, 119, 6, 0.18);
-      border: 1px solid var(--warn);
-      color: #fcd34d;
-      vertical-align: middle;
-    }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-      gap: 12px;
-      margin-bottom: 20px;
-    }
-    input, select, textarea, button {
-      width: 100%;
-      padding: 11px 13px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--panel);
-      color: var(--text);
-      font-size: 14px;
-      font-family: inherit;
-    }
-    button {
-      background: var(--accent);
-      border-color: var(--accent);
-      font-weight: 700;
-      cursor: pointer;
-    }
-    button:hover { filter: brightness(1.08); }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 18px;
-      margin-bottom: 14px;
-    }
-    .msg, .warn, .err {
-      padding: 12px 14px;
-      border-radius: 8px;
-      margin-bottom: 16px;
-      border: 1px solid transparent;
-    }
-    .msg { background: rgba(22, 163, 74, 0.14); border-color: var(--ok); }
-    .warn { background: rgba(217, 119, 6, 0.14); border-color: var(--warn); }
-    .err { background: rgba(220, 38, 38, 0.14); border-color: var(--err); }
-  </style>
-</head>
-<body>
-<script>
-  if ("serviceWorker" in navigator) {
-    window.addEventListener("load", () => {
-      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
-    });
-  }
-</script>
+OPEN_JOB_FILTER = "COALESCE(status, 'open') = 'open'"
+
+NAV_HTML = """
+<nav>
+  <a class="brand" href="{{ url_for('home') }}">
+    <span class="brand-dot"></span>
+    <span>KILCK</span>
+    <span class="brand-sub">TRANSPARENT JOBS</span>
+  </a>
+  <div class="nav-links">
+    <a href="{{ url_for('home') }}">Jobs</a>
+    <a href="{{ url_for('tracker') }}">My Applications</a>
+  </div>
+</nav>
 """
 
+HOME_TEMPLATE = (
+    BASE_CSS
+    + NAV_HTML
+    + """
+<h1>Open Transparent Jobs</h1>
+<p class="muted">Every listing shows salary upfront. HR has {{ sla_days }} working days to respond.</p>
 
-def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+<form method="get" action="{{ url_for('home') }}" style="margin:16px 0;">
+  <div class="grid">
+    <input type="text" name="q" value="{{ q }}" placeholder="Search title, company, or skill">
+    <input type="text" name="city" value="{{ city }}" placeholder="City (e.g. Chennai, Bengaluru)">
+    <button type="submit">Search</button>
+  </div>
+</form>
+
+{% if jobs %}
+  {% for job in jobs %}
+    <div class="card">
+      <strong>{{ job['title'] }}</strong> &mdash; {{ job['company'] }}
+      <div class="muted" style="margin-top:4px;">
+        {{ job['area'] }}, {{ job['city'] }}, {{ job['state'] }}, {{ job['country'] }}
+        &middot; {{ job['salary_currency'] }} {{ job['salary_min'] }}&ndash;{{ job['salary_max'] }} ({{ job['salary_period'] }})
+      </div>
+      <div class="muted" style="margin-top:4px;">Skills: {{ job['skills'] }}</div>
+      <div style="margin-top:12px;">
+        <a href="{{ url_for('job_detail', job_id=job['id']) }}">View &amp; Apply</a>
+      </div>
+    </div>
+  {% endfor %}
+{% else %}
+  <div class="card"><span class="muted">No open jobs match your search.</span></div>
+{% endif %}
+</body></html>
+"""
+)
+
+JOB_DETAIL_TEMPLATE = (
+    BASE_CSS
+    + NAV_HTML
+    + """
+<h1>{{ job['title'] }}</h1>
+<p class="muted">
+  {{ job['company'] }} &middot; {{ job['area'] }}, {{ job['city'] }}, {{ job['state'] }}, {{ job['country'] }}
+</p>
+<div class="card">
+  <strong>Salary:</strong> {{ job['salary_currency'] }} {{ job['salary_min'] }}&ndash;{{ job['salary_max'] }} ({{ job['salary_period'] }})
+  <div class="muted" style="margin-top:6px;">Skills: {{ job['skills'] }}</div>
+</div>
+
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+{% if message %}<div class="msg">{{ message }}</div>{% endif %}
+
+<h2>Apply Now</h2>
+<form method="post">
+  <div class="grid">
+    <input type="text" name="candidate_name" placeholder="Your full name" required>
+    <input type="email" name="candidate_email" placeholder="Your email" required>
+    <input type="text" name="candidate_skills" placeholder="Your skills" required>
+    <input type="text" name="resume_note" placeholder="Short note / portfolio link">
+    <button type="submit">Submit Application</button>
+  </div>
+</form>
+</body></html>
+"""
+)
+
+TRACKER_TEMPLATE = (
+    BASE_CSS
+    + NAV_HTML
+    + """
+<h1>Application Tracker</h1>
+<form method="get" action="{{ url_for('tracker') }}" style="margin:16px 0;">
+  <div class="grid">
+    <input type="email" name="email" value="{{ email }}" placeholder="Enter your email to check status" required>
+    <button type="submit">Check Status</button>
+  </div>
+</form>
+
+{% if email %}
+  {% if applications %}
+    {% for app in applications %}
+      <div class="card">
+        <strong>{{ app['job_title'] }}</strong> &mdash; {{ app['company'] }}
+        <div class="muted" style="margin-top:4px;">
+          Status: {{ app['status'] }} &middot; SLA Due: {{ app['response_due'] }}
+        </div>
+        {% if app['rejection_reason'] %}
+          <div class="warn" style="margin-top:8px;">Feedback: {{ app['rejection_reason'] }}</div>
+        {% endif %}
+      </div>
+    {% endfor %}
+  {% else %}
+    <div class="card"><span class="muted">No applications found for {{ email }}.</span></div>
+  {% endif %}
+{% endif %}
+</body></html>
+"""
+)
 
 
-def add_working_days(start: datetime, days: int = 3) -> datetime:
-    current = start
-    added = 0
-    while added < days:
-        current += timedelta(days=1)
-        if current.weekday() < 5:
-            added += 1
-    return current
+@app.route("/")
+def home():
+    q = (request.args.get("q") or "").strip()
+    city = (request.args.get("city") or "").strip()
 
+    clauses = [OPEN_JOB_FILTER]
+    params = []
 
-def haversine_km(lat1, lon1, lat2, lon2):
-    if None in (lat1, lon1, lat2, lon2):
-        return None
-    r = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dlat = math.radians(lat2 - lat1)
-    dlon = math.radians(lon2 - lon1)
-    a = (
-        math.sin(dlat / 2) ** 2
-        + math.cos(p1) * math.cos(p2) * math.sin(dlon / 2) ** 2
-    )
-    return 2 * r * math.asin(math.sqrt(a))
+    if q:
+        like = f"%{q}%"
+        clauses.append("(title LIKE ? OR company LIKE ? OR skills LIKE ?)")
+        params.extend([like, like, like])
 
+    if city:
+        clauses.append("LOWER(city) LIKE ?")
+        params.append(f"%{city.lower()}%")
 
-class _PgConnectionWrapper:
-    """Thin wrapper so existing SQLite-style queries (?, execute, commit, close) work on Postgres."""
+    sql = f"SELECT * FROM jobs WHERE {' AND '.join(clauses)} ORDER BY id DESC"
 
-    def __init__(self, conn):
-        self._conn = conn
-
-    def execute(self, sql: str, params=None):
-        cur = self._conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        pg_sql = sql.replace("?", "%s")
-        cur.execute(pg_sql, params or ())
-        return cur
-
-    def commit(self):
-        self._conn.commit()
-
-    def close(self):
-        self._conn.close()
-
-
-def connect_db():
-    if USE_POSTGRES:
-        if psycopg2 is None:
-            raise RuntimeError("psycopg2-binary is required when DATABASE_URL is set.")
-        db_url = DATABASE_URL
-        if db_url.startswith("postgres://"):
-            db_url = db_url.replace("postgres://", "postgresql://", 1)
-        raw_conn = psycopg2.connect(db_url)
-        return _PgConnectionWrapper(raw_conn)
-
-    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
-
-
-def init_db() -> None:
     conn = connect_db()
     try:
-        if USE_POSTGRES:
-            ddl_statements = [
-                """
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id SERIAL PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    company TEXT NOT NULL,
-                    country TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    city TEXT NOT NULL,
-                    area TEXT NOT NULL,
-                    lat DOUBLE PRECISION,
-                    lon DOUBLE PRECISION,
-                    salary_currency TEXT NOT NULL,
-                    salary_min INTEGER NOT NULL,
-                    salary_max INTEGER NOT NULL,
-                    salary_period TEXT NOT NULL,
-                    skills TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )
-                """,
-                """
-                CREATE TABLE IF NOT EXISTS applications (
-                    id SERIAL PRIMARY KEY,
-                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-                    candidate_name TEXT NOT NULL,
-                    candidate_email TEXT NOT NULL,
-                    candidate_skills TEXT NOT NULL,
-                    resume_note TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    rejection_reason TEXT,
-                    applied_at TEXT NOT NULL,
-                    response_due TEXT NOT NULL,
-                    responded_at TEXT
-                )
-                """,
-                """
-                CREATE TABLE IF NOT EXISTS salary_reports (
-                    id SERIAL PRIMARY KEY,
-                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-                    candidate_email TEXT NOT NULL,
-                    jd_salary TEXT NOT NULL,
-                    offered_salary TEXT NOT NULL,
-                    details TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'open',
-                    created_at TEXT NOT NULL
-                )
-                """,
-                """
-                CREATE TABLE IF NOT EXISTS company_strikes (
-                    company TEXT PRIMARY KEY,
-                    strikes INTEGER NOT NULL DEFAULT 0,
-                    unpaid_penalty_inr INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
-                )
-                """,
-                """
-                CREATE TABLE IF NOT EXISTS penalty_payments (
-                    id SERIAL PRIMARY KEY,
-                    company TEXT NOT NULL,
-                    amount_inr INTEGER NOT NULL,
-                    payment_ref TEXT NOT NULL,
-                    cleared_by TEXT NOT NULL DEFAULT 'admin',
-                    paid_at TEXT NOT NULL
-                )
-                """,
-            ]
-            for stmt in ddl_statements:
-                conn.execute(stmt)
-            conn.commit()
-        else:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    company TEXT NOT NULL,
-                    country TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    city TEXT NOT NULL,
-                    area TEXT NOT NULL,
-                    lat REAL,
-                    lon REAL,
-                    salary_currency TEXT NOT NULL,
-                    salary_min INTEGER NOT NULL,
-                    salary_max INTEGER NOT NULL,
-                    salary_period TEXT NOT NULL,
-                    skills TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
+        sync_overdue_strikes(conn)
+        jobs = conn.execute(sql, tuple(params)).fetchall()
+    finally:
+        conn.close()
 
-                CREATE TABLE IF NOT EXISTS applications (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-                    candidate_name TEXT NOT NULL,
-                    candidate_email TEXT NOT NULL,
-                    candidate_skills TEXT NOT NULL,
-                    resume_note TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    rejection_reason TEXT,
-                    applied_at TEXT NOT NULL,
-                    response_due TEXT NOT NULL,
-                    responded_at TEXT
-                );
+    return render_template_string(
+        HOME_TEMPLATE,
+        jobs=jobs,
+        q=q,
+        city=city,
+        sla_days=SLA_WORKING_DAYS,
+    )
 
-                CREATE TABLE IF NOT EXISTS salary_reports (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-                    candidate_email TEXT NOT NULL,
-                    jd_salary TEXT NOT NULL,
-                    offered_salary TEXT NOT NULL,
-                    details TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'open',
-                    created_at TEXT NOT NULL
-                );
 
-                CREATE TABLE IF NOT EXISTS company_strikes (
-                    company TEXT PRIMARY KEY,
-                    strikes INTEGER NOT NULL DEFAULT 0,
-                    unpaid_penalty_inr INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
-                );
+@app.route("/jobs/<int:job_id>", methods=["GET", "POST"])
+def job_detail(job_id: int):
+    conn = connect_db()
+    try:
+        job = conn.execute(
+            f"SELECT * FROM jobs WHERE id = ? AND {OPEN_JOB_FILTER}",
+            (job_id,),
+        ).fetchone()
+        if not job:
+            return redirect(url_for("home"))
 
-                CREATE TABLE IF NOT EXISTS penalty_payments (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    company TEXT NOT NULL,
-                    amount_inr INTEGER NOT NULL,
-                    payment_ref TEXT NOT NULL,
-                    cleared_by TEXT NOT NULL DEFAULT 'admin',
-                    paid_at TEXT NOT NULL
-                );
-                """
-            )
-            conn.commit()
+        error = None
+        message = None
+        if request.method == "POST":
+            name = (request.form.get("candidate_name") or "").strip()
+            email = (request.form.get("candidate_email") or "").strip()
+            skills = (request.form.get("candidate_skills") or "").strip()
+            note = (request.form.get("resume_note") or "").strip()
+
+            if not name or not email or not skills:
+                error = "Name, email, and skills are required."
+            else:
+                now = utc_now()
+                due = add_working_days(now, SLA_WORKING_DAYS)
+                conn.execute(
+                    """
+                    INSERT INTO applications (
+                        job_id, candidate_name, candidate_email, candidate_skills,
+                        resume_note, status, applied_at, response_due
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+                    """,
+                    (
+                        job_id,
+                        name,
+                        email,
+                        skills,
+                        note,
+                        now.isoformat(timespec="seconds"),
+                        due.isoformat(timespec="seconds"),
+                    ),
+                )
+                conn.commit()
+                message = "Application submitted. SLA timer is active."
+
+        return render_template_string(
+            JOB_DETAIL_TEMPLATE,
+            job=job,
+            error=error,
+            message=message,
+        )
     finally:
         conn.close()
 
 
-def sync_overdue_strikes(conn) -> None:
-    today = utc_now().date().isoformat()
-    overdue_rows = conn.execute(
-        """
-        SELECT a.id, j.company
-        FROM applications a
-        JOIN jobs j ON j.id = a.job_id
-        WHERE a.status = 'pending'
-          AND a.response_due < ?
-        """,
-        (today,),
-    ).fetchall()
-
-    if not overdue_rows:
-        return
-
-    now_iso = utc_now().isoformat(timespec="seconds")
-    for row in overdue_rows:
-        conn.execute(
-            """
-            UPDATE applications
-            SET status = 'overdue_strike', responded_at = ?
-            WHERE id = ? AND status = 'pending'
-            """,
-            (now_iso, row["id"]),
-        )
-        if USE_POSTGRES:
-            conn.execute(
+@app.route("/tracker")
+def tracker():
+    email = (request.args.get("email") or "").strip()
+    applications = []
+    if email:
+        conn = connect_db()
+        try:
+            sync_overdue_strikes(conn)
+            applications = conn.execute(
                 """
-                INSERT INTO company_strikes (company, strikes, unpaid_penalty_inr, updated_at)
-                VALUES (?, 1, 500, ?)
-                ON CONFLICT (company) DO UPDATE SET
-                    strikes = company_strikes.strikes + 1,
-                    unpaid_penalty_inr = LEAST(company_strikes.unpaid_penalty_inr + 500, ?),
-                    updated_at = EXCLUDED.updated_at
+                SELECT a.*, j.title AS job_title, j.company AS company
+                FROM applications a
+                JOIN jobs j ON j.id = a.job_id
+                WHERE LOWER(a.candidate_email) = LOWER(?)
+                ORDER BY a.id DESC
                 """,
-                (row["company"], now_iso, FINE_CAP_INR),
-            )
-        else:
-            conn.execute(
-                """
-                INSERT INTO company_strikes (company, strikes, unpaid_penalty_inr, updated_at)
-                VALUES (?, 1, 500, ?)
-                ON CONFLICT(company) DO UPDATE SET
-                    strikes = strikes + 1,
-                    unpaid_penalty_inr = MIN(unpaid_penalty_inr + 500, ?),
-                    updated_at = excluded.updated_at
-                """,
-                (row["company"], now_iso, FINE_CAP_INR),
-            )
-    conn.commit()
+                (email,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+    return render_template_string(TRACKER_TEMPLATE, email=email, applications=applications)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, debug=True)
