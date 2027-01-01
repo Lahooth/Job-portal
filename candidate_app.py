@@ -1,8 +1,10 @@
-from flask import Flask, g, render_template_string, request, send_from_directory, url_for
+import os
+
+from flask import Flask, redirect, render_template_string, request, url_for
 
 from shared import (
     BASE_CSS,
-    SECRET_KEY,
+    SLA_WORKING_DAYS,
     add_working_days,
     connect_db,
     haversine_km,
@@ -12,356 +14,238 @@ from shared import (
 )
 
 app = Flask(__name__)
-app.secret_key = SECRET_KEY
 init_db()
 
-
-def get_db():
-    if "db" not in g:
-        g.db = connect_db()
-    return g.db
-
-
-@app.teardown_appcontext
-def close_db(exception):
-    db = g.pop("db", None)
-    if db is not None:
-        db.close()
-
-
-@app.route("/sw.js")
-def service_worker():
-    resp = send_from_directory("static", "sw.js", mimetype="application/javascript")
-    resp.headers["Service-Worker-Allowed"] = "/"
-    resp.headers["Cache-Control"] = "no-cache"
-    return resp
-
+OPEN_JOB_FILTER = "COALESCE(status, 'open') = 'open'"
 
 NAV_HTML = """
 <nav>
-  <a href="{{ url_for('index') }}" class="brand">
-    <span class="brand-dot"></span>KILCK<span class="brand-sub">TRANSPARENT JOBS</span>
+  <a class="brand" href="{{ url_for('home') }}">
+    <span class="brand-dot"></span>
+    <span>KILCK</span>
+    <span class="brand-sub">TRANSPARENT JOBS</span>
   </a>
   <div class="nav-links">
-    <a href="{{ url_for('index') }}">Browse Jobs</a>
-    <a href="{{ url_for('status') }}">Check Status</a>
-    <a href="{{ url_for('report_salary') }}">Report Salary Mismatch</a>
+    <a href="{{ url_for('home') }}">Jobs</a>
+    <a href="{{ url_for('tracker') }}">My Applications</a>
   </div>
 </nav>
 """
 
-INDEX_HTML = (
+HOME_TEMPLATE = (
     BASE_CSS
     + NAV_HTML
     + """
-<h1>Find Jobs With Real Salaries</h1>
-<p class="muted">Zero candidate accounts. Mandatory salary ranges. 2–3 working day HR response SLA with anti-boilerplate rejection checks.</p>
+<h1>Open Transparent Jobs</h1>
+<p class="muted">Every listing shows salary upfront. HR has {{ sla_days }} working days to respond.</p>
 
-<form method="get" action="{{ url_for('index') }}" class="grid">
-  <input type="text" name="country" placeholder="Country (required)" value="{{ country }}" required>
-  <input type="text" name="state" placeholder="State (required)" value="{{ state }}" required>
-  <input type="text" name="city" placeholder="City (required)" value="{{ city }}" required>
-  <input type="text" name="q" placeholder="Role or skill keyword" value="{{ q }}">
-  <input type="number" name="radius" placeholder="Radius km (optional)" value="{{ radius }}" min="1" step="1">
-  <button type="submit">Search Roles</button>
+<form method="get" action="{{ url_for('home') }}" style="margin:16px 0;">
+  <div class="grid">
+    <input type="text" name="q" value="{{ q }}" placeholder="Search title, company, or skill">
+    <input type="text" name="city" value="{{ city }}" placeholder="City (e.g. Chennai, Bengaluru)">
+    <button type="submit">Search</button>
+  </div>
 </form>
 
-{% if searched %}
-  <h2>{{ jobs|length }} Matching Role{{ '' if jobs|length == 1 else 's' }}</h2>
-  {% if not jobs %}
-    <div class="warn">No jobs matched that location/keyword filter. Try broadening your city or removing the keyword.</div>
-  {% endif %}
+{% if jobs %}
   {% for job in jobs %}
     <div class="card">
-      <h3>
-        {{ job.title }}
-        {% if job.verified_salary_flags > 0 %}
-          <span class="badge-flag">Salary Mismatch Verified ({{ job.verified_salary_flags }})</span>
-        {% elif job.open_salary_flags > 0 %}
-          <span class="badge-verified">Salary Flag Under Review ({{ job.open_salary_flags }})</span>
-        {% endif %}
-      </h3>
-      <p><strong>{{ job.company }}</strong> · {{ job.area }}, {{ job.city }}, {{ job.state }}, {{ job.country }}</p>
-      <p>
-        <strong>{{ job.salary_currency }} {{ "{:,}".format(job.salary_min) }} – {{ "{:,}".format(job.salary_max) }}</strong>
-        <span class="muted">({{ job.salary_period }})</span>
-        {% if job.distance_km is not none %}
-          · <span class="muted">{{ "%.1f"|format(job.distance_km) }} km away</span>
-        {% endif %}
-      </p>
-      <p class="muted">Skills: {{ job.skills }}</p>
-      <a href="{{ url_for('apply', job_id=job.id) }}">Apply Without Account</a>
+      <strong>{{ job['title'] }}</strong> &mdash; {{ job['company'] }}
+      <div class="muted" style="margin-top:4px;">
+        {{ job['area'] }}, {{ job['city'] }}, {{ job['state'] }}, {{ job['country'] }}
+        &middot; {{ job['salary_currency'] }} {{ job['salary_min'] }}&ndash;{{ job['salary_max'] }} ({{ job['salary_period'] }})
+      </div>
+      <div class="muted" style="margin-top:4px;">Skills: {{ job['skills'] }}</div>
+      <div style="margin-top:12px;">
+        <a href="{{ url_for('job_detail', job_id=job['id']) }}">View &amp; Apply</a>
+      </div>
     </div>
   {% endfor %}
 {% else %}
-  <div class="card">
-    <h3>Start with your location</h3>
-    <p class="muted">Enter Country, State, and City above to view transparent listings near you (for example: <strong>India / Karnataka / Bengaluru</strong> or <strong>UAE / Dubai / Dubai</strong>).</p>
-  </div>
+  <div class="card"><span class="muted">No open jobs match your search.</span></div>
 {% endif %}
+</body></html>
 """
 )
 
-APPLY_HTML = (
+JOB_DETAIL_TEMPLATE = (
     BASE_CSS
     + NAV_HTML
     + """
-<h1>Apply: {{ job.title }}</h1>
+<h1>{{ job['title'] }}</h1>
+<p class="muted">
+  {{ job['company'] }} &middot; {{ job['area'] }}, {{ job['city'] }}, {{ job['state'] }}, {{ job['country'] }}
+</p>
 <div class="card">
-  <p><strong>{{ job.company }}</strong> · {{ job.area }}, {{ job.city }}, {{ job.state }}, {{ job.country }}</p>
-  <p><strong>{{ job.salary_currency }} {{ "{:,}".format(job.salary_min) }} – {{ "{:,}".format(job.salary_max) }}</strong> <span class="muted">({{ job.salary_period }})</span></p>
-  <p class="muted">Skills: {{ job.skills }}</p>
+  <strong>Salary:</strong> {{ job['salary_currency'] }} {{ job['salary_min'] }}&ndash;{{ job['salary_max'] }} ({{ job['salary_period'] }})
+  <div class="muted" style="margin-top:6px;">Skills: {{ job['skills'] }}</div>
 </div>
 
-{% if msg %}
-  <div class="msg">{{ msg }}</div>
-{% endif %}
-{% if err %}
-  <div class="err">{{ err }}</div>
-{% endif %}
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+{% if message %}<div class="msg">{{ message }}</div>{% endif %}
 
-<form method="post" class="grid" style="grid-template-columns: 1fr;">
-  <input type="text" name="candidate_name" placeholder="Full Name" required>
-  <input type="email" name="candidate_email" placeholder="Email Address (used to check status)" required>
-  <input type="text" name="candidate_skills" placeholder="Your key skills (e.g. Python, SQL, FastAPI)" required>
-  <textarea name="resume_note" rows="4" placeholder="Short summary, relevant experience, or portfolio/resume link" required></textarea>
-  <button type="submit">Submit Application</button>
+<h2>Apply Now</h2>
+<form method="post">
+  <div class="grid">
+    <input type="text" name="candidate_name" placeholder="Your full name" required>
+    <input type="email" name="candidate_email" placeholder="Your email" required>
+    <input type="text" name="candidate_skills" placeholder="Your skills" required>
+    <input type="text" name="resume_note" placeholder="Short note / portfolio link">
+    <button type="submit">Submit Application</button>
+  </div>
 </form>
+</body></html>
 """
 )
 
-STATUS_HTML = (
+TRACKER_TEMPLATE = (
     BASE_CSS
     + NAV_HTML
     + """
-<h1>Check Application Status</h1>
-<p class="muted">Enter the email you used when applying. No login or password required.</p>
-
-<form method="get" action="{{ url_for('status') }}" class="grid" style="grid-template-columns: 1fr auto;">
-  <input type="email" name="email" placeholder="you@example.com" value="{{ email }}" required>
-  <button type="submit">Track</button>
+<h1>Application Tracker</h1>
+<form method="get" action="{{ url_for('tracker') }}" style="margin:16px 0;">
+  <div class="grid">
+    <input type="email" name="email" value="{{ email }}" placeholder="Enter your email to check status" required>
+    <button type="submit">Check Status</button>
+  </div>
 </form>
 
 {% if email %}
-  <h2>Applications for {{ email }}</h2>
-  {% if not apps %}
-    <div class="warn">No applications found for that email address.</div>
-  {% endif %}
-  {% for a in apps %}
-    <div class="card">
-      <h3>{{ a.title }} — {{ a.company }}</h3>
-      <p>
-        Status: <strong>{{ a.status|upper }}</strong>
-        · Applied: <span class="muted">{{ a.applied_at[:10] }}</span>
-        · HR Response Due: <span class="muted">{{ a.response_due }}</span>
-      </p>
-      {% if a.status == 'rejected' and a.rejection_reason %}
-        <div class="err" style="margin-top: 10px; margin-bottom: 0;">
-          <strong>HR Rejection Reason:</strong> {{ a.rejection_reason }}
+  {% if applications %}
+    {% for app in applications %}
+      <div class="card">
+        <strong>{{ app['job_title'] }}</strong> &mdash; {{ app['company'] }}
+        <div class="muted" style="margin-top:4px;">
+          Status: {{ app['status'] }} &middot; SLA Due: {{ app['response_due'] }}
         </div>
-      {% elif a.status == 'shortlisted' %}
-        <div class="msg" style="margin-top: 10px; margin-bottom: 0;">
-          Shortlisted by HR. Check your email for next steps.
-        </div>
-      {% elif a.status == 'pending' %}
-        <p class="muted">Awaiting HR decision within the 3-working-day SLA window.</p>
-      {% endif %}
-    </div>
-  {% endfor %}
-{% endif %}
-"""
-)
-
-REPORT_HTML = (
-    BASE_CSS
-    + NAV_HTML
-    + """
-<h1>Report Salary Mismatch</h1>
-<p class="muted">If a company offered less than the transparent salary range posted in the JD, flag it here for Admin review.</p>
-
-{% if msg %}
-  <div class="msg">{{ msg }}</div>
-{% endif %}
-{% if err %}
-  <div class="err">{{ err }}</div>
-{% endif %}
-
-<form method="post" class="grid" style="grid-template-columns: 1fr;">
-  <select name="job_id" required>
-    <option value="">Select the Job Listing</option>
-    {% for j in jobs %}
-      <option value="{{ j.id }}">{{ j.company }} — {{ j.title }} ({{ j.salary_currency }} {{ "{:,}".format(j.salary_min) }}–{{ "{:,}".format(j.salary_max) }} {{ j.salary_period }})</option>
+        {% if app['rejection_reason'] %}
+          <div class="warn" style="margin-top:8px;">Feedback: {{ app['rejection_reason'] }}</div>
+        {% endif %}
+      </div>
     {% endfor %}
-  </select>
-  <input type="email" name="candidate_email" placeholder="Your Email Address" required>
-  <input type="text" name="jd_salary" placeholder="Salary listed in JD (e.g. INR 12L - 16L annual)" required>
-  <input type="text" name="offered_salary" placeholder="Actual salary offered in call/email" required>
-  <textarea name="details" rows="4" placeholder="Describe what happened (date, recruiter name, offer details)" required></textarea>
-  <button type="submit">Submit Report</button>
-</form>
+  {% else %}
+    <div class="card"><span class="muted">No applications found for {{ email }}.</span></div>
+  {% endif %}
+{% endif %}
+</body></html>
 """
 )
 
 
 @app.route("/")
-def index():
-    db = get_db()
-    sync_overdue_strikes(db)
-
-    country = (request.args.get("country") or "").strip()
-    state = (request.args.get("state") or "").strip()
-    city = (request.args.get("city") or "").strip()
+def home():
     q = (request.args.get("q") or "").strip()
-    radius_raw = (request.args.get("radius") or "").strip()
+    city = (request.args.get("city") or "").strip()
 
-    searched = bool(country and state and city)
-    jobs = []
+    clauses = [OPEN_JOB_FILTER]
+    params = []
 
-    if searched:
-        sql = """
-            SELECT
-                j.*,
-                (
-                    SELECT COUNT(*)
-                    FROM salary_reports sr
-                    JOIN jobs j2 ON j2.id = sr.job_id
-                    WHERE LOWER(j2.company) = LOWER(j.company)
-                      AND sr.status = 'verified'
-                ) AS verified_salary_flags,
-                (
-                    SELECT COUNT(*)
-                    FROM salary_reports sr
-                    JOIN jobs j2 ON j2.id = sr.job_id
-                    WHERE LOWER(j2.company) = LOWER(j.company)
-                      AND sr.status = 'open'
-                ) AS open_salary_flags
-            FROM jobs j
-            WHERE LOWER(j.country) = LOWER(?)
-              AND LOWER(j.state) = LOWER(?)
-              AND LOWER(j.city) = LOWER(?)
-        """
-        params = [country, state, city]
-        if q:
-            like = f"%{q}%"
-            sql += " AND (LOWER(j.title) LIKE LOWER(?) OR LOWER(j.skills) LIKE LOWER(?) OR LOWER(j.company) LIKE LOWER(?))"
-            params.extend([like, like, like])
-        sql += " ORDER BY j.id DESC"
+    if q:
+        like = f"%{q}%"
+        clauses.append("(title LIKE ? OR company LIKE ? OR skills LIKE ?)")
+        params.extend([like, like, like])
 
-        rows = db.execute(sql, params).fetchall()
-        center_lat = rows[0]["lat"] if rows else None
-        center_lon = rows[0]["lon"] if rows else None
-        radius_val = float(radius_raw) if radius_raw.replace(".", "", 1).isdigit() else None
+    if city:
+        clauses.append("LOWER(city) LIKE ?")
+        params.append(f"%{city.lower()}%")
 
-        for r in rows:
-            item = dict(r)
-            if center_lat is not None and center_lon is not None:
-                dist = haversine_km(center_lat, center_lon, r["lat"], r["lon"])
-            else:
-                dist = None
-            item["distance_km"] = dist
-            if radius_val is not None and dist is not None and dist > radius_val:
-                continue
-            jobs.append(item)
+    sql = f"SELECT * FROM jobs WHERE {' AND '.join(clauses)} ORDER BY id DESC"
+
+    conn = connect_db()
+    try:
+        sync_overdue_strikes(conn)
+        jobs = conn.execute(sql, tuple(params)).fetchall()
+    finally:
+        conn.close()
 
     return render_template_string(
-        INDEX_HTML,
-        country=country,
-        state=state,
-        city=city,
-        q=q,
-        radius=radius_raw,
-        searched=searched,
+        HOME_TEMPLATE,
         jobs=jobs,
+        q=q,
+        city=city,
+        sla_days=SLA_WORKING_DAYS,
     )
 
 
-@app.route("/apply/<int:job_id>", methods=["GET", "POST"])
-def apply(job_id: int):
-    db = get_db()
-    job = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-    if not job:
-        return "Job not found", 404
+@app.route("/jobs/<int:job_id>", methods=["GET", "POST"])
+def job_detail(job_id: int):
+    conn = connect_db()
+    try:
+        job = conn.execute(
+            f"SELECT * FROM jobs WHERE id = ? AND {OPEN_JOB_FILTER}",
+            (job_id,),
+        ).fetchone()
+        if not job:
+            return redirect(url_for("home"))
 
-    msg = None
-    err = None
+        error = None
+        message = None
+        if request.method == "POST":
+            name = (request.form.get("candidate_name") or "").strip()
+            email = (request.form.get("candidate_email") or "").strip()
+            skills = (request.form.get("candidate_skills") or "").strip()
+            note = (request.form.get("resume_note") or "").strip()
 
-    if request.method == "POST":
-        name = (request.form.get("candidate_name") or "").strip()
-        email = (request.form.get("candidate_email") or "").strip().lower()
-        skills = (request.form.get("candidate_skills") or "").strip()
-        note = (request.form.get("resume_note") or "").strip()
+            if not name or not email or not skills:
+                error = "Name, email, and skills are required."
+            else:
+                now = utc_now()
+                due = add_working_days(now, SLA_WORKING_DAYS)
+                conn.execute(
+                    """
+                    INSERT INTO applications (
+                        job_id, candidate_name, candidate_email, candidate_skills,
+                        resume_note, status, applied_at, response_due
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+                    """,
+                    (
+                        job_id,
+                        name,
+                        email,
+                        skills,
+                        note,
+                        now.isoformat(timespec="seconds"),
+                        due.isoformat(timespec="seconds"),
+                    ),
+                )
+                conn.commit()
+                message = "Application submitted. SLA timer is active."
 
-        if not (name and email and skills and note):
-            err = "All fields are required."
-        else:
-            now = utc_now()
-            due_date = add_working_days(now, days=3).date().isoformat()
-            db.execute(
-                """
-                INSERT INTO applications (
-                    job_id, candidate_name, candidate_email, candidate_skills,
-                    resume_note, applied_at, response_due
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (job_id, name, email, skills, note, now.isoformat(timespec="seconds"), due_date),
-            )
-            db.commit()
-            msg = f"Application submitted! HR must respond by {due_date}. Track status using {email}."
-
-    return render_template_string(APPLY_HTML, job=job, msg=msg, err=err)
+        return render_template_string(
+            JOB_DETAIL_TEMPLATE,
+            job=job,
+            error=error,
+            message=message,
+        )
+    finally:
+        conn.close()
 
 
-@app.route("/status")
-def status():
-    db = get_db()
-    sync_overdue_strikes(db)
-    email = (request.args.get("email") or "").strip().lower()
-    apps = []
+@app.route("/tracker")
+def tracker():
+    email = (request.args.get("email") or "").strip()
+    applications = []
     if email:
-        apps = db.execute(
-            """
-            SELECT a.*, j.title, j.company
-            FROM applications a
-            JOIN jobs j ON j.id = a.job_id
-            WHERE LOWER(a.candidate_email) = LOWER(?)
-            ORDER BY a.id DESC
-            """,
-            (email,),
-        ).fetchall()
-    return render_template_string(STATUS_HTML, email=email, apps=apps)
-
-
-@app.route("/report-salary", methods=["GET", "POST"])
-def report_salary():
-    db = get_db()
-    jobs = db.execute("SELECT * FROM jobs ORDER BY id DESC").fetchall()
-    msg = None
-    err = None
-
-    if request.method == "POST":
-        job_id = request.form.get("job_id")
-        email = (request.form.get("candidate_email") or "").strip().lower()
-        jd_salary = (request.form.get("jd_salary") or "").strip()
-        offered_salary = (request.form.get("offered_salary") or "").strip()
-        details = (request.form.get("details") or "").strip()
-
-        if not (job_id and email and jd_salary and offered_salary and details):
-            err = "Please complete all fields before submitting your report."
-        else:
-            now = utc_now().isoformat(timespec="seconds")
-            db.execute(
+        conn = connect_db()
+        try:
+            sync_overdue_strikes(conn)
+            applications = conn.execute(
                 """
-                INSERT INTO salary_reports (
-                    job_id, candidate_email, jd_salary, offered_salary, details, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                SELECT a.*, j.title AS job_title, j.company AS company
+                FROM applications a
+                JOIN jobs j ON j.id = a.job_id
+                WHERE LOWER(a.candidate_email) = LOWER(?)
+                ORDER BY a.id DESC
                 """,
-                (int(job_id), email, jd_salary, offered_salary, details, now),
-            )
-            db.commit()
-            msg = "Salary mismatch report submitted for Admin review. Thank you for keeping KILCK transparent."
+                (email,),
+            ).fetchall()
+        finally:
+            conn.close()
 
-    return render_template_string(REPORT_HTML, jobs=jobs, msg=msg, err=err)
+    return render_template_string(TRACKER_TEMPLATE, email=email, applications=applications)
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=True)
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, debug=True)
